@@ -86,6 +86,13 @@ ADMIN_NAME = "Sossou Kouamé Appolinaire"
 
 end_of_day_processed: set = set()        # jours déjà traités (évite doublons)
 
+# ============================================================================
+# DÉTAILS DERNIÈRE PRÉDICTION (pour /explication)
+# ============================================================================
+
+last_prediction_details: Optional[Dict] = None   # contexte complet de la dernière prédiction
+prediction_explanations: List[Dict] = []          # historique des 20 dernières (pour /explication)
+
 RESUME_EXPRESSIONS = [
     # Expressions classiques
     "🎉 Bingo ! Les prédictions reprennent ! Bot créé par Sossou Kouamé",
@@ -664,6 +671,18 @@ async def update_prediction_message(game_number: int, status: str, trouve: bool,
 
     final_status = 'gagne' if trouve else 'perdu'
 
+    # Mettre à jour les détails de la dernière prédiction + historique
+    for exp in prediction_explanations:
+        if exp.get('pred_game') == game_number and exp['status'] == 'en_cours':
+            exp['status'] = final_status
+            exp['result_game'] = game_number
+            exp['rattrapage'] = rattrapage
+            break
+    if last_prediction_details and last_prediction_details.get('pred_game') == game_number:
+        last_prediction_details['status'] = final_status
+        last_prediction_details['result_game'] = game_number
+        last_prediction_details['rattrapage'] = rattrapage
+
     new_msg = format_prediction_message(
         game_number, suit, final_status,
         rattrapage=rattrapage
@@ -798,6 +817,7 @@ async def process_compteur2(game_number: int, player_suits: List[str]):
     - Compteur5 dit 'inverse' → prédire le costume inverse (comportement normal)
     """
     global compteur2_absences, compteur2_last_game, compteur2_last_seen, compteur2_processed_games
+    global last_prediction_details, prediction_explanations
 
     if not compteur2_active:
         return
@@ -851,11 +871,14 @@ async def process_compteur2(game_number: int, player_suits: List[str]):
                 else:
                     decision = 'inverse'
 
+                inv_suit = SUIT_INVERSE.get(suit, suit)
+                c5_inv_count = compteur5_presences.get(inv_suit, 0)
+
                 if decision == 'manque':
                     predict_suit = suit
                     logger.info(
                         f"🔮 Compteur5 → MANQUE: {suit} absent {compteur2_b}x "
-                        f"mais {SUIT_INVERSE.get(suit, '?')} chaud {compteur5_bz}x "
+                        f"mais {inv_suit} chaud {compteur5_bz}x "
                         f"→ prédit le manque {suit} pour #{pred_game}"
                     )
                 else:
@@ -864,6 +887,27 @@ async def process_compteur2(game_number: int, player_suits: List[str]):
                         f"🔮 Compteur5 → INVERSE: {suit} absent {compteur2_b}x "
                         f"→ prédit l'inverse {predict_suit} pour #{pred_game}"
                     )
+
+                # Sauvegarder les détails complets pour /explication
+                detail = {
+                    'game_triggered':   game_number,
+                    'pred_game':        pred_game,
+                    'absent_suit':      suit,
+                    'c2_count':         count,
+                    'c2_b':             compteur2_b,
+                    'inv_suit':         inv_suit,
+                    'c5_inv_count':     c5_inv_count,
+                    'c5_bz':            compteur5_bz,
+                    'c5_decision':      decision,
+                    'predicted_suit':   predict_suit,
+                    'predicted_at':     datetime.now(),
+                    'status':           'en_cours',
+                    'result_game':      None,
+                }
+                last_prediction_details = detail
+                prediction_explanations.insert(0, detail)
+                if len(prediction_explanations) > 20:
+                    prediction_explanations.pop()
 
                 await send_prediction(pred_game, predict_suit, suit, decision)
                 compteur2_absences[suit] = 0
@@ -2192,6 +2236,87 @@ async def cmd_conseils(event):
         logger.error(f"Erreur cmd_conseils: {e}")
         await event.respond(f"❌ Erreur: {e}")
 
+async def cmd_explication(event):
+    """Liste tableau des 20 dernières prédictions avec raisons (C2, C5, décision, résultat)."""
+    if event.is_group or event.is_channel:
+        return
+    if event.sender_id != ADMIN_ID and ADMIN_ID != 0:
+        await event.respond("🔒 Admin uniquement")
+        return
+
+    if not prediction_explanations:
+        await event.respond(
+            "❓ **Aucune prédiction enregistrée.**\n\n"
+            "Aucune prédiction n'a encore été émise depuis le démarrage du bot.\n"
+            "Attendez qu'un costume atteigne le seuil B."
+        )
+        return
+
+    total = len(prediction_explanations)
+    lines = [
+        f"📋 **HISTORIQUE DES {total} DERNIÈRES PRÉDICTIONS**",
+        f"⚙️ Paramètres actuels : B={compteur2_b} | Bz={compteur5_bz}",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    for i, d in enumerate(prediction_explanations, 1):
+        absent_d = SUIT_DISPLAY.get(d['absent_suit'], d['absent_suit'])
+        inv_d    = SUIT_DISPLAY.get(d['inv_suit'],    d['inv_suit'])
+        pred_d   = SUIT_DISPLAY.get(d['predicted_suit'], d['predicted_suit'])
+        pred_n   = SUIT_NAME_FR.get(d['predicted_suit'], d['predicted_suit'])
+
+        # Heure
+        heure = d['predicted_at'].strftime('%H:%M')
+
+        # Raison C2
+        c2_raison = f"{absent_d} absent {d['c2_count']}x"
+
+        # Décision C5
+        if d['c5_decision'] == 'inverse':
+            c5_raison = f"C5:{inv_d}{d['c5_inv_count']}x≤1→INV"
+        else:
+            c5_raison = f"C5:{inv_d}{d['c5_inv_count']}x≥2→MNQ"
+
+        # Résultat
+        status = d.get('status', 'en_cours')
+        if status == 'gagne':
+            r = d.get('rattrapage', 0)
+            res = f"✅R{r}"
+        elif status == 'perdu':
+            res = "❌"
+        else:
+            res = "⏳"
+
+        lines.append(
+            f"**{i:02d}.** #{d['pred_game']} | {heure} | {c2_raison} | {c5_raison} | → {pred_d}{pred_n} | {res}"
+        )
+
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+    # Statistiques rapides
+    gagne  = sum(1 for d in prediction_explanations if d.get('status') == 'gagne')
+    perdu  = sum(1 for d in prediction_explanations if d.get('status') == 'perdu')
+    en_cours = sum(1 for d in prediction_explanations if d.get('status') == 'en_cours')
+    resolus = gagne + perdu
+    wr = (gagne / resolus * 100) if resolus > 0 else 0
+
+    inv_count = sum(1 for d in prediction_explanations if d.get('c5_decision') == 'inverse')
+    mnq_count = sum(1 for d in prediction_explanations if d.get('c5_decision') == 'manque')
+
+    lines.append(f"✅ Gagné: {gagne}  ❌ Perdu: {perdu}  ⏳ En cours: {en_cours}")
+    lines.append(f"🏆 Taux de réussite : **{wr:.1f}%** ({resolus} résolues)")
+    lines.append(f"🔵 Décisions C5 : INV={inv_count} | MNQ={mnq_count}")
+    lines.append("")
+    lines.append("_Légende: INV=Inverse | MNQ=Manque | R0=direct | R1/R2=rattrapage_")
+    lines.append("🤖 **Baccarat AI** — By Sossou Kouamé Appolinaire")
+
+    try:
+        await event.respond("\n".join(lines))
+    except Exception as e:
+        logger.error(f"Erreur cmd_explication: {e}")
+        await event.respond(f"❌ Erreur: {e}")
+
+
 async def cmd_help(event):
     if event.is_group or event.is_channel:
         return
@@ -2230,7 +2355,8 @@ async def cmd_help(event):
         "**📊 Rapports & Analyses:**\n"
         "`/bilan` — Bilan complet (prédictions + écarts + fréquences + évolution + conseils)\n"
         "`/ecarts` — Rapport détaillé des manquements par costume\n"
-        "`/conseils` — Recommandations intelligentes B/Bz\n\n"
+        "`/conseils` — Recommandations intelligentes B/Bz\n"
+        "`/explication` — Tableau des 20 dernières prédictions (raison C2, décision C5, résultat)\n\n"
         "`/help` — Cette aide"
     )
 
@@ -2251,6 +2377,7 @@ def setup_handlers():
     client.add_event_handler(cmd_bilan, events.NewMessage(pattern=r'^/bilan$'))
     client.add_event_handler(cmd_ecarts, events.NewMessage(pattern=r'^/ecarts$'))
     client.add_event_handler(cmd_conseils, events.NewMessage(pattern=r'^/conseils$'))
+    client.add_event_handler(cmd_explication, events.NewMessage(pattern=r'^/explication$'))
     client.add_event_handler(cmd_status, events.NewMessage(pattern=r'^/status$'))
     client.add_event_handler(cmd_history, events.NewMessage(pattern=r'^/history$'))
     client.add_event_handler(cmd_help, events.NewMessage(pattern=r'^/help$'))
