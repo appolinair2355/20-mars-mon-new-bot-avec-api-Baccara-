@@ -56,6 +56,7 @@ prediction_history: List[Dict] = []
 MAX_HISTORY_SIZE = 100
 api_results_cache: Dict[int, dict] = {}
 player_processed_games: set = set()
+last_predicted_game_number: int = 0
 
 # ============================================================================
 # SYSTÈME DE PAUSE PAR CYCLE
@@ -392,11 +393,7 @@ def format_prediction_message(game_number: int, suit: str, status: str = 'en_cou
         )
 
     elif status == 'gagne':
-        # Rattrapage 3 a un header légèrement différent
-        if rattrapage == 3:
-            header = f"🏆 𝐁𝐀𝐂𝐂𝐀𝐑𝐀 🎲 #{game_number}"
-        else:
-            header = f"🏆 PRÉDICTION #{game_number}"
+        header = f"🏆 PRÉDICTION #{game_number}"
 
         emoji_map = {0: "0️⃣", 1: "1️⃣", 2: "2️⃣", 3: "3️⃣"}
         emoji = emoji_map.get(rattrapage, f"{rattrapage}")
@@ -565,7 +562,7 @@ def get_compteur2_status_text() -> str:
 async def send_prediction(game_number: int, suit: str, triggered_by_suit: str,
                           compteur5_mode: str = 'inverse') -> Optional[int]:
     """Envoie une prédiction au canal."""
-    global last_prediction_time, attente_locked, pause_active, pause_counter
+    global last_prediction_time, attente_locked, pause_active, pause_counter, last_predicted_game_number
 
     if pause_active:
         logger.info(f"⏸️ En pause, prédiction #{game_number} non envoyée")
@@ -578,6 +575,24 @@ async def send_prediction(game_number: int, suit: str, triggered_by_suit: str,
     if game_number in pending_predictions:
         logger.warning(f"⚠️ #{game_number} déjà dans pending_predictions, envoi annulé")
         return None
+
+    # Attendre que toutes les vérifications soient terminées avant d'envoyer une nouvelle prédiction
+    if pending_predictions:
+        logger.info(
+            f"⏳ Prédiction #{game_number} ignorée: "
+            f"{len(pending_predictions)} prédiction(s) en attente de vérification"
+        )
+        return None
+
+    # Vérifier l'écart minimum de 2 entre les numéros de prédiction
+    if last_predicted_game_number > 0:
+        gap = game_number - last_predicted_game_number
+        if gap < 2:
+            logger.info(
+                f"⛔ Prédiction #{game_number} ignorée: écart insuffisant "
+                f"(dernier prédit=#{last_predicted_game_number}, écart={gap} < 2)"
+            )
+            return None
 
     prediction_entity = await resolve_channel(PREDICTION_CHANNEL_ID)
     if not prediction_entity:
@@ -593,6 +608,7 @@ async def send_prediction(game_number: int, suit: str, triggered_by_suit: str,
     try:
         sent = await client.send_message(prediction_entity, msg)
         last_prediction_time = datetime.now()
+        last_predicted_game_number = game_number
 
         pending_predictions[game_number] = {
             'suit': suit,
@@ -947,17 +963,16 @@ async def api_polling_loop():
                     # ── 1. VÉRIFICATION DYNAMIQUE ──────────────────────────────
                     await check_prediction_result_dynamic(game_number, player_suits, is_finished)
 
-                    # ── 2. COMPTEUR5 + COMPTEUR2 (une seule fois par jeu) ──────
-                    if game_number not in player_processed_games:
+                    # ── 2. COMPTEUR5 + COMPTEUR2 (uniquement sur jeux terminés) ──────
+                    if is_finished and game_number not in player_processed_games:
                         player_processed_games.add(game_number)
                         if len(player_processed_games) > 500:
                             oldest = min(player_processed_games)
                             player_processed_games.discard(oldest)
 
                         logger.info(
-                            f"🃏 Jeu #{game_number} | Joueur: {p_display} "
-                            f"| Gagnant: {result.get('winner')} "
-                            f"| Terminé: {is_finished}"
+                            f"🃏 Jeu #{game_number} terminé | Joueur: {p_display} "
+                            f"| Gagnant: {result.get('winner')}"
                         )
 
                         # Mettre à jour Compteur5 en premier
@@ -967,12 +982,11 @@ async def api_polling_loop():
                         # Traiter Compteur2 (consulte Compteur5)
                         await process_compteur2(game_number, player_suits)
 
-                        # Mettre à jour le bilan (uniquement sur jeux terminés pour la précision)
-                        if is_finished:
-                            update_bilan(game_number, player_suits)
+                        # Mettre à jour le bilan
+                        update_bilan(game_number, player_suits)
 
                         # Détection fin de journée (jeu 1440)
-                        if game_number >= END_OF_DAY_GAME and is_finished:
+                        if game_number >= END_OF_DAY_GAME:
                             today_key = datetime.now().strftime('%Y-%m-%d')
                             if today_key not in end_of_day_processed:
                                 asyncio.create_task(process_end_of_day())
@@ -1038,10 +1052,6 @@ async def auto_reset_system():
             await asyncio.sleep(60)
 
             now = datetime.now()
-            if now.hour == 1 and now.minute == 0:
-                logger.info("🕐 Reset automatique 1h00")
-                await perform_full_reset("Reset automatique 1h00")
-                await asyncio.sleep(60)
 
             # Vérifier pause bloquée
             if pause_active and pause_end_time:
@@ -1058,7 +1068,7 @@ async def auto_reset_system():
             await asyncio.sleep(60)
 
 async def perform_full_reset(reason: str):
-    global pending_predictions, last_prediction_time
+    global pending_predictions, last_prediction_time, last_predicted_game_number
     global compteur2_absences, compteur2_last_game, attente_locked
     global compteur2_last_seen, compteur2_processed_games
     global player_processed_games, api_results_cache
@@ -1096,6 +1106,7 @@ async def perform_full_reset(reason: str):
     api_results_cache = {}
     pause_counter = 0
     pause_cycle_index = 0
+    last_predicted_game_number = 0
 
     reset_bilan()
 
